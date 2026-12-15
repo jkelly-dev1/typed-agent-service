@@ -45,6 +45,23 @@ describe('POST /v1/chat', () => {
     expect(problem.issues.some((i) => i.path === 'message')).toBe(true);
   });
 
+  it('counts the message and system length limits in code points', async () => {
+    // An emoji outside the Basic Multilingual Plane is one code point and two
+    // UTF-16 code units, so these limits admit twice that many code units.
+    app = testApp();
+    const emoji = '\u{1F600}';
+    const cases = [
+      [{ message: emoji.repeat(4000) }, 200],
+      [{ message: emoji.repeat(4001) }, 400],
+      [{ message: 'hi', system: emoji.repeat(2000) }, 200],
+      [{ message: 'hi', system: emoji.repeat(2001) }, 400],
+    ] as const;
+    for (const [payload, status] of cases) {
+      const res = await app.inject({ method: 'POST', url: '/v1/chat', payload });
+      expect(res.statusCode).toBe(status);
+    }
+  });
+
   it('rejects a body that is not JSON, an empty body, and an oversized body as client errors', async () => {
     // None of these reach the schema validator: Fastify's body parser refuses
     // them first, and each refusal is the client's mistake, not the server's.

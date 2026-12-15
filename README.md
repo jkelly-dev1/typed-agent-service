@@ -43,6 +43,7 @@ variables.
 | Invalid bodies get a real 400 before the stream starts | `tests/sse.test.ts` "rejects invalid bodies BEFORE the stream starts" and "rejects a body that is not JSON, or is empty, BEFORE the stream starts" |
 | In-flight stream failures arrive as an error frame | `tests/sse.test.ts` "delivers in-flight failures" |
 | Validation errors return problem+json with field issues | `tests/routes.test.ts` "rejects an invalid body" |
+| The message and system length limits count code points | `tests/routes.test.ts` "counts the message and system length limits in code points" |
 | Unexpected errors never leak internals | `tests/routes.test.ts` "never leaks internals" |
 | A body that is not JSON, is empty, or is oversized is the client's error, not a 500 | `tests/routes.test.ts` "rejects a body that is not JSON, an empty body, and an oversized body" (mutation-checked: stop honoring Fastify's own 4xx and it fails) |
 | A provider's own error text never reaches the client; the cause goes to the log | `tests/routes.test.ts` "never delivers the provider's own error text", `tests/agent-loop.test.ts` "reports a provider failure as a code" (mutation-checked: pass the message through and both fail) |
@@ -165,7 +166,7 @@ declares. CI runs every suite, both clients included, on Node 20, 22 and 24.
 
 ```
 npm ci
-npm test          # 79 tests, fully offline (64 service, 15 React client)
+npm test          # 80 tests, fully offline (65 service, 15 React client)
 npm run demo      # end-to-end over real HTTP with the mock provider
 npm run dev       # start on http://127.0.0.1:3000
 ```
@@ -189,7 +190,10 @@ curl -N -X POST localhost:3000/v1/chat/stream \
 - `POST /v1/chat` runs the agent and returns the whole run as JSON: answer,
   iteration count, and every tool call with the input the model supplied,
   whether the tool accepted it, and its result. The input is reported as sent;
-  the executor receives only the validated form.
+  the executor receives only the validated form. Both routes take a `message`
+  of 1 to 4000 characters and an optional `system` of 1 to 2000, counted in
+  Unicode code points, so a character outside the Basic Multilingual Plane
+  counts once.
 - `POST /v1/chat/stream` returns `text/event-stream`. Frames are typed agent
   events: `token`, `tool_call`, `tool_result`, then exactly one terminal
   `done` or `error` frame. One asymmetry is deliberate: after the stream
