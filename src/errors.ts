@@ -55,6 +55,7 @@ const TITLES: Record<number, string> = {
   400: 'Bad Request',
   413: 'Content Too Large',
   415: 'Unsupported Media Type',
+  422: 'Unprocessable Content',
   499: 'Client Closed Request',
   500: 'Internal Server Error',
   502: 'Bad Gateway',

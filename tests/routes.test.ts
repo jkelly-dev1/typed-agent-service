@@ -82,6 +82,18 @@ describe('POST /v1/chat', () => {
     }
   });
 
+  it('answers a content type it has no parser for as 415', async () => {
+    app = testApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/chat',
+      headers: { 'content-type': 'text/csv' },
+      payload: 'a,b',
+    });
+    expect(res.statusCode).toBe(415);
+    expect(res.json()).toMatchObject({ status: 415, code: 'unsupported_media_type' });
+  });
+
   it('never leaks internals on unexpected errors', async () => {
     app = testApp();
     // Force an unexpected error type through the boundary.
@@ -90,8 +102,9 @@ describe('POST /v1/chat', () => {
     });
     const res = await app.inject({ method: 'GET', url: '/boom' });
     expect(res.statusCode).toBe(500);
-    const problem = res.json() as { detail: string; code: string };
+    const problem = res.json() as { detail: string; code: string; requestId: string };
     expect(problem.code).toBe('internal_error');
+    expect(problem.requestId).toBeTruthy();
     expect(problem.detail).not.toContain('secret');
   });
 
@@ -289,6 +302,50 @@ describe('provider failures', () => {
     });
     expect(sse.payload).not.toContain('sk-secret');
     expect(sse.payload).not.toContain('ECONNREFUSED');
+  });
+});
+
+describe('the log', () => {
+  const capture = () => {
+    const lines: string[] = [];
+    return { lines, stream: { write: (line: string) => void lines.push(line) } };
+  };
+
+  it("carries a provider failure's cause under the request id the client was given", async () => {
+    const { lines, stream } = capture();
+    const failing: Provider = {
+      name: 'failing',
+      // eslint-disable-next-line require-yield
+      async *stream() {
+        throw new Error('upstream said ECONNREFUSED');
+      },
+    };
+    app = testApp({ LOG_LEVEL: 'error' }, failing, stream);
+    const res = await app.inject({ method: 'POST', url: '/v1/chat', payload: { message: 'hi' } });
+    const { requestId } = res.json() as { requestId: string };
+    const causes = lines.map((l) => JSON.parse(l)).filter((l) => l.msg === 'provider failed');
+    expect(causes).toMatchObject([{ reqId: requestId, err: { message: 'upstream said ECONNREFUSED' } }]);
+
+    const sse = await app.inject({ method: 'POST', url: '/v1/chat/stream', payload: { message: 'hi' } });
+    expect(JSON.parse(lines.at(-1) as string)).toMatchObject({ reqId: sse.headers['x-request-id'] });
+  });
+
+  it('redacts credentials in a logged header block', async () => {
+    const { lines, stream } = capture();
+    app = testApp({ LOG_LEVEL: 'info' }, undefined, stream);
+    app.get('/probe', (request) => {
+      request.log.info({ headers: request.headers }, 'headers');
+      request.log.info({ req: request }, 'request');
+      return 'ok';
+    });
+    await app.inject({ url: '/probe', headers: { authorization: 'Bearer hunter2', 'x-api-key': 'hunter3', accept: 'kept' } });
+    expect(JSON.parse(lines.find((l) => l.includes('"msg":"headers"')) as string).headers).toMatchObject({
+      authorization: '[Redacted]',
+      'x-api-key': '[Redacted]',
+      accept: 'kept',
+    });
+    expect(lines.some((l) => l.includes('"msg":"request"'))).toBe(true);
+    expect(lines.join('')).not.toMatch(/hunter[23]/);
   });
 });
 

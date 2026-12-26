@@ -1,12 +1,16 @@
-import type { ContentBlock, Provider, ProviderEvent, ProviderRequest } from './types.js';
+import { parseToolArguments } from './tool-arguments.js';
+import type { ContentBlock, Provider, ProviderEvent, ProviderRequest, StopReason } from './types.js';
 
 /**
  * Anthropic adapter. The SDK is imported lazily so the service and its tests
  * never load (or need) it unless this provider is actually selected.
  *
  * Streaming strategy: text deltas are forwarded as they arrive; tool_use
- * blocks are taken from the final message (their JSON input arrives as
- * incremental fragments, so the assembled form is the reliable one).
+ * blocks are taken from the final message, with their input parsed from the
+ * JSON text the model sent. The SDK's own assembled input comes from a
+ * tolerant parser that completes or drops malformed JSON. Thinking blocks
+ * are kept in their place and sent back whole with the tool results, which is
+ * what lets the model go on from its own reasoning; clients never see them.
  */
 export class AnthropicProvider implements Provider {
   readonly name = 'anthropic';
@@ -39,27 +43,57 @@ export class AnthropicProvider implements Provider {
       { signal },
     );
 
+    const toolJson = new Map<number, string>();
+    let thinking: ThinkingBlockParam | undefined;
     for await (const event of stream) {
-      if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
+      if (event.type === 'content_block_start') {
+        const block = event.content_block;
+        thinking = block.type === 'thinking' || block.type === 'redacted_thinking' ? { ...block } : undefined;
+      } else if (event.type === 'content_block_stop' && thinking) {
+        yield { type: 'reasoning', block: thinking };
+        thinking = undefined;
+      }
+      if (event.type !== 'content_block_delta') continue;
+      if (event.delta.type === 'text_delta') {
         yield { type: 'text', text: event.delta.text };
+      } else if (event.delta.type === 'input_json_delta') {
+        toolJson.set(event.index, (toolJson.get(event.index) ?? '') + event.delta.partial_json);
+      } else if (event.delta.type === 'thinking_delta' && thinking?.type === 'thinking') {
+        thinking.thinking += event.delta.thinking;
+      } else if (event.delta.type === 'signature_delta' && thinking?.type === 'thinking') {
+        thinking.signature = event.delta.signature;
       }
     }
 
     const final = await stream.finalMessage();
-    for (const block of final.content) {
+    for (const [index, block] of final.content.entries()) {
       if (block.type === 'tool_use') {
-        yield { type: 'tool_use', id: block.id, name: block.name, input: block.input };
+        // A compatible server can send the whole input at the block's start,
+        // with no JSON text after it.
+        const json = toolJson.get(index);
+        const input = json === undefined ? block.input : parseToolArguments(json);
+        yield { type: 'tool_use', id: block.id, name: block.name, input };
       }
     }
-    yield {
-      type: 'stop',
-      reason:
-        final.stop_reason === 'tool_use'
-          ? 'tool_use'
-          : final.stop_reason === 'max_tokens'
-            ? 'max_tokens'
-            : 'end_turn',
-    };
+    yield { type: 'stop', reason: toStopReason(final.stop_reason) };
+  }
+}
+
+/** A reason this adapter does not know is an error, not an ordinary end of turn. */
+function toStopReason(reason: string | null): StopReason {
+  switch (reason) {
+    case 'end_turn':
+    case 'stop_sequence':
+      return 'end_turn';
+    case 'tool_use':
+      return 'tool_use';
+    case 'max_tokens':
+    case 'model_context_window_exceeded':
+      return 'max_tokens';
+    case 'refusal':
+      return 'refused';
+    default:
+      throw new Error(`Unknown stop_reason: ${reason}`);
   }
 }
 
@@ -67,17 +101,31 @@ export class AnthropicProvider implements Provider {
  * Structural match for the SDK's ContentBlockParam variants, declared locally
  * so no SDK types are imported at module level (the SDK stays a lazy import).
  */
+type ThinkingBlockParam =
+  | { type: 'thinking'; thinking: string; signature: string }
+  | { type: 'redacted_thinking'; data: string };
 type AnthropicBlockParam =
+  | ThinkingBlockParam
   | { type: 'text'; text: string }
-  | { type: 'tool_use'; id: string; name: string; input: unknown }
+  | { type: 'tool_use'; id: string; name: string; input: object }
   | { type: 'tool_result'; tool_use_id: string; content: string; is_error: boolean };
+
+/**
+ * The API accepts only an object as a tool input. A call whose arguments were
+ * anything else was refused, and its error result says so to the model.
+ */
+function toInputObject(input: unknown): object {
+  return typeof input === 'object' && input !== null && !Array.isArray(input) ? input : {};
+}
 
 function toAnthropicBlock(block: ContentBlock): AnthropicBlockParam {
   switch (block.kind) {
     case 'text':
       return { type: 'text', text: block.text };
+    case 'reasoning':
+      return block.block as ThinkingBlockParam;
     case 'tool_use':
-      return { type: 'tool_use', id: block.id, name: block.name, input: block.input };
+      return { type: 'tool_use', id: block.id, name: block.name, input: toInputObject(block.input) };
     case 'tool_result':
       return {
         type: 'tool_result',

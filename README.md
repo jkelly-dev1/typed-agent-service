@@ -33,29 +33,37 @@ variables.
 
 | Claim | Test |
 | --- | --- |
-| Schema-invalid tool calls never reach an executor | `tests/tools.test.ts` "rejects schema-invalid input" |
+| Schema-invalid tool calls never reach an executor | `tests/tools.test.ts` "never calls the executor with input the schema refuses, an unknown key included" (mutation-checked: run the executor first and it fails) |
 | Unknown tools are refused as data, not crashes | `tests/tools.test.ts` "rejects unknown tools" |
-| Tool executor failures are captured, the loop survives | `tests/tools.test.ts`, `tests/agent-loop.test.ts` |
-| The calculator cannot execute arbitrary code | `tests/tools.test.ts` "rejects malformed input" |
-| The iteration cap terminates a model that never stops | `tests/agent-loop.test.ts` "enforces the iteration cap" (mutation-checked: remove the cap and the test fails) |
-| A bad tool call becomes an error result the model sees | `tests/agent-loop.test.ts` "feeds schema-invalid tool input back" |
-| SSE frames reassemble losslessly into the final answer | `tests/sse.test.ts` "streams the run as typed event frames" |
-| Invalid bodies get a real 400 before the stream starts | `tests/sse.test.ts` "rejects invalid bodies BEFORE the stream starts" and "rejects a body that is not JSON, or is empty, BEFORE the stream starts" |
-| In-flight stream failures arrive as an error frame | `tests/sse.test.ts` "delivers in-flight failures" |
-| Validation errors return problem+json with field issues | `tests/routes.test.ts` "rejects an invalid body" |
+| Tool executor failures are captured, the loop survives | `tests/tools.test.ts` "captures executor failures as data, not crashes", `tests/agent-loop.test.ts` "survives a tool that fails and finishes the run" |
+| The calculator cannot execute arbitrary code | `tests/tools.test.ts` "refuses code with its own message and runs none of it" (mutation-checked: fall back to `eval` and it fails) |
+| The iteration cap terminates a model that never stops | `tests/agent-loop.test.ts` "enforces the iteration cap on a model that never stops requesting tools" (mutation-checked: remove the cap and the test fails) |
+| A bad tool call becomes an error result the model sees | `tests/agent-loop.test.ts` "feeds schema-invalid tool input back as an error result and still completes" |
+| SSE frames reassemble losslessly into the final answer | `tests/sse.test.ts` "streams the run as typed event frames ending in done" |
+| Invalid bodies get a real 400 before the stream starts | `tests/sse.test.ts` "rejects invalid bodies BEFORE the stream starts (real 400, not an error frame)" and "rejects a body that is not JSON, or is empty, BEFORE the stream starts" |
+| In-flight stream failures arrive as an error frame | `tests/sse.test.ts` "delivers in-flight failures as an error frame (status already sent)" |
+| Validation errors return problem+json with field issues | `tests/routes.test.ts` "rejects an invalid body with problem+json and field-level issues" |
 | The message and system length limits count code points | `tests/routes.test.ts` "counts the message and system length limits in code points" |
-| Unexpected errors never leak internals | `tests/routes.test.ts` "never leaks internals" |
-| A body that is not JSON, is empty, or is oversized is the client's error, not a 500 | `tests/routes.test.ts` "rejects a body that is not JSON, an empty body, and an oversized body" (mutation-checked: stop honoring Fastify's own 4xx and it fails) |
-| A provider's own error text never reaches the client; the cause goes to the log | `tests/routes.test.ts` "never delivers the provider's own error text", `tests/agent-loop.test.ts` "reports a provider failure as a code" (mutation-checked: pass the message through and both fail) |
-| The loop hands the provider its tools and the request's system prompt | `tests/routes.test.ts` "hands the provider the registered tools" (mutation-checked: send `tools: []` and it fails, along with every test that expects a tool call) |
-| Cancellation reaches the provider, on client disconnect and on the server time limit | `tests/real-http.test.ts` "cancels the run at the provider when the client disconnects", "... when the server time limit passes" (mutation-checked: never arm either signal and the matching test fails) |
+| Unexpected errors never leak internals | `tests/routes.test.ts` "never leaks internals on unexpected errors" |
+| A body that is not JSON, is empty, or is oversized is the client's error, not a 500 | `tests/routes.test.ts` "rejects a body that is not JSON, an empty body, and an oversized body as client errors" (mutation-checked: stop honoring Fastify's own 4xx and it fails) |
+| A provider's own error text never reaches the client; the cause goes to the log | `tests/routes.test.ts` "never delivers the provider's own error text to the client, on either route", `tests/agent-loop.test.ts` "reports a provider failure as a code and sends the cause to the log" (mutation-checked: pass the message through and both fail); `tests/routes.test.ts` "carries a provider failure's cause under the request id the client was given" |
+| The loop hands the provider its tools and the request's system prompt | `tests/routes.test.ts` "hands the provider the registered tools and the request's system prompt" (mutation-checked: send `tools: []` and it fails, along with every test that expects a tool call) |
+| Cancellation reaches the provider, on client disconnect and on the server time limit | `tests/real-http.test.ts` "cancels the run at the provider when the client disconnects mid-stream", "... when the server time limit passes" (mutation-checked: never arm either signal and the matching test fails) |
 | A client-supplied request id is bounded before it is echoed or logged | `tests/routes.test.ts` "echoes a well-formed x-request-id and replaces one that is not" |
 | The glossary never answers from the object prototype | `tests/tools.test.ts` "glossary does not answer from the object prototype" |
 | Unary minus binds looser than power: `-2 ^ 2` is -4 | `tests/tools.test.ts` "gives unary minus lower precedence than power" |
-| Runs complete over a real socket, not just inject | `tests/real-http.test.ts` (regression: a request-close listener aborted every real-HTTP run while inject tests passed) |
+| Runs complete over a real socket, not just inject | `tests/real-http.test.ts` "completes a buffered run without self-aborting" and "streams SSE to completion with a done frame" (regression: a request-close listener aborted every real-HTTP run while inject tests passed) |
 | Provider selection needs BOTH name and credential; keys never cross-match | `tests/providers.test.ts` "provider resolution" |
 | The conversation model maps correctly to OpenAI roles | `tests/providers.test.ts` "OpenAI wire conversion" |
-| Malformed streamed tool arguments hit the Zod boundary, not JSON.parse crashes | `tests/providers.test.ts` "passes malformed tool arguments through" |
+| Malformed streamed tool arguments hit the Zod boundary, not JSON.parse crashes | `tests/provider-stream.test.ts` "refuses malformed tool arguments and reports them as the model sent them", through each provider's real SDK against a loopback server |
+| A provider stream that stops early, or at the time limit, is never reported as `done` | `tests/provider-stream.test.ts` "reports a run stopped by the time limit mid-answer as a timeout, never as done" and "reports a stream that ends early as a provider failure, never as done" (mutation-checked: accept an OpenAI stream with no finish reason, abort check included, and both fail) |
+| Claude's thinking blocks return to it unchanged and in place, and reach no client | `tests/provider-stream.test.ts` "returns thinking blocks whole and in their place, and shows them to no client" |
+| A refusal or a content filter is `refused`, not an empty answer | `tests/provider-stream.test.ts` "what each stop reason becomes" |
+| A client that stops reading pauses the run | `tests/real-http.test.ts` "stops pulling from the provider while the client is not reading" (mutation-checked: ignore the socket's buffer and it fails) |
+| A missing Host header and an Expect the service cannot meet are problem+json too | `tests/real-http.test.ts` "answers a missing Host header and an Expect it cannot meet as problem+json" |
+| A client that never reads is cut off at the server time limit | `tests/real-http.test.ts` "ends the run and then the connection of a client that never reads, at the time limit" |
+| Real environment variables win over file values, and a missing `ENV_FILE` stops startup | `tests/env.test.ts` "fills unset variables from ENV_FILE and never replaces a real one" and "refuses an ENV_FILE that is not there" |
+| Neither provider SDK is loaded in mock mode | `tests/lazy-sdk.test.ts` "loads neither provider SDK in mock mode" |
 | SSE frames split across network reads are reassembled, not dropped | `web/tests/sse.test.ts` "holds a frame split across two chunks until the rest arrives" (mutation-checked: stop retaining the buffer and it fails) |
 | An event type the client does not know is ignored, not thrown | `web/tests/sse.test.ts` "ignores an event type it does not know instead of throwing" |
 | Streamed tokens are joined into one answer | `web/tests/App.test.tsx` "joins streamed tokens into one answer" |
@@ -79,6 +87,8 @@ variables.
 | That run is a 500 `truncated` on the JSON route and a `truncated` error frame on the stream | `tests/routes.test.ts` "answers a run cut off at the output token limit as 500 truncated, on either route" (mutation-checked: drop the status mapping and it fails) |
 | A failure writing a frame sends a fixed message, not the error text | `tests/sse.test.ts` "sends a fixed message, not the error text, when writing a frame fails" |
 | `unit_convert` refuses a temperature below absolute zero | `tests/tools.test.ts` "refuses a temperature below absolute zero instead of converting it" |
+| Both clients say "run complete" only after `done`, and "run stopped" after Stop | `web/tests/App.test.tsx` and `web-ng/src/app/app.spec.ts` "how a run ends" |
+| Both clients end the run at its terminal frame | `web/tests/chat.test.ts` and `web-ng/src/lib/chat.spec.ts` "ends at the terminal frame, even if the body stays open or holds more" and "ends at an error frame too, and gives the body back" |
 | Both clients report a stream that ended with no `done` or `error` frame | `web/tests/chat.test.ts` and `web-ng/src/lib/chat.spec.ts` "reports a stream that ended without done or error as incomplete" |
 
 ## The web clients
@@ -110,7 +120,7 @@ as an `error` event. Those do not look alike and both are tested.
 
 ### Angular, in `web-ng/`
 
-The same page, standalone components, signals, and Angular 21's zoneless
+The same page, standalone components, signals, and Angular 22's zoneless
 change detection. `zone.js` is not installed at all: every piece of state is a
 signal, so the view updates because a signal changed rather than because
 something patched `setTimeout`. That matters for a token stream, which arrives
@@ -119,7 +129,7 @@ inside an async read loop.
 ```
 cd web-ng && npm ci
 npm start          # ng serve on :4200, proxying /v1 to :3000
-npm test           # 15 tests
+npm test           # 31 tests
 ```
 
 Open http://localhost:4200 and not `http://127.0.0.1:4200`. The dev server binds
@@ -127,13 +137,12 @@ IPv6 loopback only, so the dotted-quad address is refused. The React client's
 dev server does the same thing on :5173.
 
 It is a separate npm package, with its own LOCKFILE, and it had to be. Two
-version pairs disagree and neither can be talked out of it: Angular 21 pins
-TypeScript 5.9 while the service is on 7, and it pins Vite 7 while the React
-client is on 8. It also pins jsdom 28, and the root has no jsdom at all: the
-jsdom 30 its vitest would have resolved pulls a version of undici that will not
-load on this machine's Node, so the React client tests run on happy-dom.
-Angular's own pin runs fine. Two lockfiles cost one extra `npm ci` in CI and
-settle both.
+things disagree and neither can be talked out of it: Angular 22 pins TypeScript
+6.0 while the service is on 7, and it needs Node 22.22.3 or newer while the
+service and the React client also support Node 20. Its tests run on jsdom, and
+the root has no jsdom at all: the jsdom 30 its vitest would have resolved fails
+to load on Node 20, so the React client tests run on happy-dom. Two lockfiles
+cost one extra `npm ci` in CI and settle both.
 
 The SSE parser is vendored into each client rather than shared, and the two
 copies are CHARACTER-IDENTICAL. Sharing a module across two npm packages on
@@ -161,12 +170,16 @@ the React client untypechecked entirely while every check still passes.
 
 ## Quickstart
 
-`package.json` declares Node 20.19 or newer, the floor the test toolchain
-declares. CI runs every suite, both clients included, on Node 20, 22 and 24.
+`package.json` declares Node 20.19, 22.12 or 24 and newer, the releases that
+Vite and Vitest both declare. CI runs the service and React suites on Node 20,
+22 and 24. The Angular client declares Node 22.22.3, 24.15 or 26 and newer, as
+Angular 22 does, and CI runs it on 22 and 24. On Node 20, `npm ci` prints an engine warning
+for `@testing-library/jest-dom`, a test-only package that declares Node 22; the
+suites pass there.
 
 ```
 npm ci
-npm test          # 80 tests, fully offline (65 service, 15 React client)
+npm test          # 144 tests, fully offline (115 service, 29 React client)
 npm run demo      # end-to-end over real HTTP with the mock provider
 npm run dev       # start on http://127.0.0.1:3000
 ```
@@ -204,10 +217,11 @@ curl -N -X POST localhost:3000/v1/chat/stream \
 - Every error response is `application/problem+json` with a stable `code` and
   the request id for correlation with the structured logs. Each of the
   service's own outcomes has its own status: a client that disconnected is 499,
-  the server time limit is 504 `timeout`, a model that stops at its output
-  token limit is 500 `truncated`, and a provider failure is 502
-  `provider_error` with a fixed message, its cause logged under the request
-  id rather than sent to the client.
+  the server time limit is 504 `timeout`, a model that stops at a token limit
+  is 500 `truncated`, a model that declines to answer is 422 `refused`, and a
+  provider failure is 502 `provider_error` with a fixed message, its cause
+  logged under the request id rather than sent to the client. On the stream,
+  that request id is the `x-request-id` response header.
 
 ## Real models
 
@@ -220,13 +234,23 @@ AGENT_PROVIDER=anthropic npm run demo
 AGENT_PROVIDER=openai    npm run demo
 ```
 
-Provider selection requires both the provider name and its credential; anything
-else falls back to the offline mock, so the service always starts and tests
-never depend on the network. Both provider SDKs are imported lazily and are not
-loaded at all in mock mode. Credentials come from the environment, a gitignored
-`.env`, or an `ENV_FILE` pointing at a file of variables; real environment
-variables always win over file values, which is what makes the per-run
-`AGENT_PROVIDER=` switch work.
+Provider selection requires both the provider name and its credential; with
+either one missing or blank the service runs the offline mock, so tests never
+depend on the network. A provider name it does not know, or a setting out of
+range, stops it at startup with a message naming the setting. Both provider
+SDKs are imported lazily and are not loaded at all in mock mode. Credentials
+come from the environment, a gitignored `.env`, or an `ENV_FILE` pointing at a
+file of variables; real environment variables always win over file values,
+which is what makes the per-run `AGENT_PROVIDER=` switch work.
+
+`ANTHROPIC_MODEL` and `OPENAI_MODEL` choose the model. The service has been run
+by hand against Claude Opus 5.6, Claude Sonnet 5, GPT-4o and GPT-6.1 Terra,
+each through a run with more than one tool call. `MAX_TOKENS` covers a model's
+thinking as well as its answer, so a model that thinks at length needs more
+than the default of 1024. Claude's thinking blocks go back to it unchanged with
+the tool results and are never sent to a client. GPT-6.1 Terra refuses tools
+together with reasoning on Chat Completions, the API this adapter uses; set
+`OPENAI_REASONING_EFFORT=none` for it. The variable is not sent unless it is set.
 
 ## Design notes
 

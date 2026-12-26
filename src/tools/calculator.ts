@@ -107,7 +107,7 @@ export const calculatorTool = defineTool({
   name: 'calculator',
   description:
     'Evaluate an arithmetic expression. Supports + - * / % ^ parentheses and decimal numbers. Use for any math instead of computing yourself.',
-  schema: z.object({
+  schema: z.strictObject({
     expression: z
       .string()
       .min(1)

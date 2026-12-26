@@ -2,13 +2,25 @@ import { describe, expect, it } from 'vitest';
 import { loadConfig, resolveProviderName } from '../src/config.js';
 import { getProvider } from '../src/providers/index.js';
 import { MockProvider } from '../src/providers/mock.js';
-import { parseToolArguments, toOpenAiMessages, toOpenAiTools } from '../src/providers/openai.js';
+import { toOpenAiMessages, toOpenAiTools } from '../src/providers/openai.js';
+import { parseToolArguments } from '../src/providers/tool-arguments.js';
 import type { ChatMessage, ProviderEvent, ToolSpec } from '../src/providers/types.js';
 import { buildRegistry } from '../src/server.js';
 
 describe('provider resolution', () => {
   it('defaults to mock with no configuration', () => {
     expect(resolveProviderName(loadConfig({}))).toBe('mock');
+  });
+
+  it('reads a blank setting as unset and refuses a provider name it does not know', () => {
+    const blank = loadConfig({ AGENT_PROVIDER: '', ANTHROPIC_API_KEY: '', OPENAI_API_KEY: '', PORT: '' });
+    expect(resolveProviderName(blank)).toBe('mock');
+    expect(blank.PORT).toBe(3000);
+    const spaces = loadConfig({ AGENT_PROVIDER: 'openai', OPENAI_API_KEY: '  ', MAX_TOKENS: ' ' });
+    expect(resolveProviderName(spaces)).toBe('mock');
+    expect(spaces.MAX_TOKENS).toBe(1024);
+    expect(resolveProviderName(loadConfig({ AGENT_PROVIDER: 'openai', OPENAI_API_KEY: '' }))).toBe('mock');
+    expect(() => loadConfig({ AGENT_PROVIDER: 'openia' })).toThrow(/AGENT_PROVIDER/);
   });
 
   it('requires BOTH the provider name and its credential', () => {

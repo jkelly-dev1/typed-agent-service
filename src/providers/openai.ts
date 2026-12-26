@@ -1,4 +1,5 @@
-import type { ChatMessage, Provider, ProviderEvent, ProviderRequest, ToolSpec } from './types.js';
+import { parseToolArguments } from './tool-arguments.js';
+import type { ChatMessage, Provider, ProviderEvent, ProviderRequest, StopReason, ToolSpec } from './types.js';
 
 /**
  * OpenAI adapter (Chat Completions with function tools, streamed). The SDK is
@@ -76,15 +77,27 @@ export function toOpenAiTools(tools: ToolSpec[]): Array<{
   }));
 }
 
-/** Parse accumulated tool arguments; hand back raw text if malformed. */
-export function parseToolArguments(raw: string): unknown {
-  if (raw.trim().length === 0) return {};
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return raw;
+/**
+ * A reason this adapter does not know is an error, not an ordinary end of
+ * turn. Some compatible servers report `stop` on a turn that calls tools, so
+ * the calls themselves decide between those two.
+ */
+function toStopReason(finishReason: string, calledTools: boolean, refused: boolean): StopReason {
+  switch (finishReason) {
+    case 'stop':
+    case 'tool_calls':
+      if (refused) return 'refused';
+      return calledTools ? 'tool_use' : 'end_turn';
+    case 'length':
+      return 'max_tokens';
+    case 'content_filter':
+      return 'refused';
+    default:
+      throw new Error(`Unknown finish_reason: ${finishReason}`);
   }
 }
+
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
 
 export class OpenAiProvider implements Provider {
   readonly name = 'openai';
@@ -92,6 +105,7 @@ export class OpenAiProvider implements Provider {
   constructor(
     private readonly apiKey: string,
     private readonly model: string,
+    private readonly reasoningEffort?: ReasoningEffort,
   ) {}
 
   async *stream(request: ProviderRequest, signal: AbortSignal): AsyncGenerator<ProviderEvent, void, void> {
@@ -102,6 +116,8 @@ export class OpenAiProvider implements Provider {
       {
         model: this.model,
         max_completion_tokens: request.maxTokens,
+        // Sent only when set: a model without reasoning refuses the parameter.
+        ...(this.reasoningEffort ? { reasoning_effort: this.reasoningEffort } : {}),
         messages: [{ role: 'system', content: request.system }, ...toOpenAiMessages(request.messages)],
         tools: toOpenAiTools(request.tools),
         stream: true,
@@ -111,12 +127,17 @@ export class OpenAiProvider implements Provider {
 
     const pending = new Map<number, { id: string; name: string; args: string }>();
     let finishReason: string | null = null;
+    let refused = false;
 
     for await (const chunk of stream) {
       const choice = chunk.choices[0];
       if (!choice) continue;
       if (choice.delta.content) {
         yield { type: 'text', text: choice.delta.content };
+      }
+      if (choice.delta.refusal) {
+        refused = true;
+        yield { type: 'text', text: choice.delta.refusal };
       }
       for (const delta of choice.delta.tool_calls ?? []) {
         const slot = pending.get(delta.index) ?? { id: '', name: '', args: '' };
@@ -128,13 +149,14 @@ export class OpenAiProvider implements Provider {
       if (choice.finish_reason) finishReason = choice.finish_reason;
     }
 
+    // The SDK's iterator returns quietly when the request is aborted or the
+    // connection ends early, so a complete turn is known by its finish_reason.
+    signal.throwIfAborted();
+    if (finishReason === null) throw new Error('The stream ended without a finish_reason');
+
     for (const [, call] of [...pending.entries()].sort(([a], [b]) => a - b)) {
       yield { type: 'tool_use', id: call.id, name: call.name, input: parseToolArguments(call.args) };
     }
-    yield {
-      type: 'stop',
-      reason:
-        finishReason === 'tool_calls' ? 'tool_use' : finishReason === 'length' ? 'max_tokens' : 'end_turn',
-    };
+    yield { type: 'stop', reason: toStopReason(finishReason, pending.size > 0, refused) };
   }
 }

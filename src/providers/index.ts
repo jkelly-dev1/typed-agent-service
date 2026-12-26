@@ -11,7 +11,7 @@ export function getProvider(config: AppConfig): Provider {
     return new AnthropicProvider(config.ANTHROPIC_API_KEY as string, config.ANTHROPIC_MODEL);
   }
   if (name === 'openai') {
-    return new OpenAiProvider(config.OPENAI_API_KEY as string, config.OPENAI_MODEL);
+    return new OpenAiProvider(config.OPENAI_API_KEY as string, config.OPENAI_MODEL, config.OPENAI_REASONING_EFFORT);
   }
   return new MockProvider();
 }

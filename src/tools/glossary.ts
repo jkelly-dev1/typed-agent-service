@@ -30,7 +30,7 @@ export const glossaryTool = defineTool({
   name: 'glossary_lookup',
   description:
     'Look up an AI-governance term in the local glossary. Returns the definition, or reports that the term is not present. Answer glossary questions ONLY from this tool; if the term is not found, say so.',
-  schema: z.object({
+  schema: z.strictObject({
     term: z.string().min(1).max(100).describe('The term to look up, e.g. "audit trail"'),
   }),
   execute({ term }) {

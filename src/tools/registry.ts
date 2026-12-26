@@ -4,8 +4,10 @@ import type { ToolSpec } from '../providers/types.js';
 /**
  * Tool definitions carry their Zod schema. The schema is the single source of
  * truth: it validates every tool call at runtime, infers the TypeScript type
- * the executor receives, and generates the JSON Schema the model sees. There
- * is no way to register a tool whose executor disagrees with its schema.
+ * the executor receives, and generates the JSON Schema the model sees. An
+ * executor written inside `defineTool` with no annotation of its own takes its
+ * input type from the schema beside it. Use `z.strictObject`: the generated
+ * JSON Schema forbids unknown keys, and a strict schema refuses them too.
  */
 export interface Tool<S extends z.ZodType = z.ZodType> {
   name: string;

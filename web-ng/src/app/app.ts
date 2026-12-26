@@ -1,7 +1,15 @@
-import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
+import {
+  ChangeDetectionStrategy, Component, DestroyRef, type ElementRef, afterRenderEffect, computed, inject, signal, viewChild,
+} from '@angular/core';
 import { ChatService } from '../lib/chat';
-import { isTerminal, type AgentEvent } from '../lib/sse';
+import type { AgentEvent } from '../lib/sse';
 import { EventStreamComponent } from './event-stream';
+
+/** True when focus is on `button` or on nothing, and the reader has no text selected. */
+function focusIsLoose(button: HTMLElement): boolean {
+  const at = document.activeElement;
+  return at === button || (at === document.body && document.getSelection()?.isCollapsed !== false);
+}
 
 /**
  * One page: ask, watch the run, stop it. No router, no state library, no
@@ -30,6 +38,7 @@ import { EventStreamComponent } from './event-stream';
         <label for="message">Message</label>
         <textarea
           id="message"
+          #input
           rows="3"
           [value]="message()"
           [disabled]="running()"
@@ -39,10 +48,8 @@ import { EventStreamComponent } from './event-stream';
           <button type="submit" [disabled]="running() || !message().trim()">
             {{ running() ? 'Running' : 'Send' }}
           </button>
-          <button type="button" (click)="stop()" [disabled]="!running()">Stop</button>
-          @if (finished() && !running()) {
-            <span class="hint">run complete</span>
-          }
+          <button type="button" #stopButton (click)="stop()" [disabled]="!running()">Stop</button>
+          <span class="hint" role="status">{{ status() }}</span>
         </div>
       </form>
 
@@ -57,15 +64,41 @@ export class App {
   protected readonly events = signal<AgentEvent[]>([]);
   protected readonly answer = signal('');
   protected readonly running = signal(false);
-  protected readonly finished = computed(() => this.events().some(isTerminal));
+  private readonly stopped = signal(false);
+  /** A failed run says so in the alert, so it has no status of its own. */
+  protected readonly status = computed(() => {
+    if (this.running()) return '';
+    if (this.events().some((e) => e.type === 'done')) return 'run complete';
+    return this.stopped() ? 'run stopped' : '';
+  });
 
+  private readonly input = viewChild.required<ElementRef<HTMLTextAreaElement>>('input');
+  private readonly stopButton = viewChild.required<ElementRef<HTMLButtonElement>>('stopButton');
   private abort: AbortController | null = null;
+  private ran = false;
+
+  constructor() {
+    inject(DestroyRef).onDestroy(() => this.abort?.abort()); // a page that is gone wants no run
+    // The control that had focus is disabled when a run starts and again when
+    // it ends. Focus moves to the one that is usable, unless it is elsewhere.
+    afterRenderEffect(() => {
+      const running = this.running();
+      const stop = this.stopButton().nativeElement;
+      if (running) {
+        this.ran = true;
+        stop.focus();
+      } else if (this.ran && focusIsLoose(stop)) {
+        this.input().nativeElement.focus();
+      }
+    });
+  }
 
   protected async send(event: Event): Promise<void> {
     event.preventDefault();
     if (this.running() || !this.message().trim()) return;
     this.events.set([]);
     this.answer.set('');
+    this.stopped.set(false);
     this.running.set(true);
     const controller = new AbortController();
     this.abort = controller;
@@ -89,6 +122,7 @@ export class App {
         ]);
       }
     } finally {
+      this.stopped.set(controller.signal.aborted);
       this.running.set(false);
       this.abort = null;
     }

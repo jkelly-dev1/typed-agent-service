@@ -79,18 +79,28 @@ export function convert(value: number, from: string, to: string): number {
   throw new Error(`Cannot convert between '${from}' and '${to}' (different quantities or unknown units)`);
 }
 
+/**
+ * Six decimals, or seven significant digits for a length or mass below one, so
+ * a small quantity is not reported as zero. A temperature near zero is a
+ * rounding residue, not a small quantity.
+ */
+function round(result: number, unit: string): number {
+  const small = Math.abs(result) < 1 && !(TEMPERATURE_UNITS as readonly string[]).includes(unit);
+  return Number(small ? result.toPrecision(7) : result.toFixed(6));
+}
+
 export const unitConvertTool = defineTool({
   name: 'unit_convert',
   description:
     'Convert a value between units. Length: mm cm m km in ft yd mi. Mass: mg g kg oz lb. Temperature: c f k. Units of different quantities cannot be mixed.',
-  schema: z.object({
+  schema: z.strictObject({
     value: z.number().finite().describe('The numeric value to convert'),
     from: UnitEnum.describe('Source unit code, e.g. "km"'),
     to: UnitEnum.describe('Target unit code, e.g. "mi"'),
   }),
   execute({ value, from, to }) {
     const result = convert(value, from, to);
-    const rounded = Math.round(result * 1e6) / 1e6;
-    return `${value} ${from} = ${rounded} ${to}`;
+    if (!Number.isFinite(result)) throw new Error('Result is not a finite number');
+    return `${value} ${from} = ${round(result, to)} ${to}`;
   },
 });

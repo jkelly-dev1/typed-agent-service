@@ -11,9 +11,13 @@ import { buildApp } from '../src/server.js';
  * A provider may be injected in place of the configured one, which is how a
  * test observes what the loop hands over or makes the provider fail on cue.
  */
-export function testApp(env: Record<string, string> = {}, provider?: Provider): FastifyInstance {
+export function testApp(
+  env: Record<string, string> = {},
+  provider?: Provider,
+  logStream?: { write(line: string): void },
+): FastifyInstance {
   const config = loadConfig({ LOG_LEVEL: 'fatal', ...env });
-  return buildApp(provider ? { config, provider } : { config });
+  return buildApp({ config, ...(provider ? { provider } : {}), ...(logStream ? { logStream } : {}) });
 }
 
 export interface SseFrame {

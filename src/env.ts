@@ -19,7 +19,9 @@ export function loadEnvFiles(env: NodeJS.ProcessEnv = process.env): void {
   }
   try {
     process.loadEnvFile('.env');
-  } catch {
-    // No local .env: fine, the mock provider needs no credentials.
+  } catch (err) {
+    // No local .env is fine: the mock provider needs no credentials. One that
+    // is there and cannot be read is an error, as an explicit file's is.
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
 }

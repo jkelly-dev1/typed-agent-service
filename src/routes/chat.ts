@@ -36,7 +36,8 @@ interface CompletedRun {
 /**
  * A terminal error event becomes a problem+json status, and each of the
  * service's own controls gets its own status: a client that left is 499,
- * the server time limit is 504, and the iteration cap is 500.
+ * the server time limit is 504, and the iteration cap is 500. A refusal by
+ * the model is 422: the request was understood and will not be answered.
  *
  * The cap is not 502. That status states an upstream server returned something
  * invalid, and when the cap is reached every provider call has succeeded: the
@@ -56,9 +57,10 @@ const STATUS_BY_CODE: Record<string, number> = {
   aborted: 499,
   timeout: 504,
   max_iterations_exceeded: 500,
-  // The model stopped at the configured output limit. The limit is this
-  // service's setting, so the incomplete run is reported as this end's.
+  // The model stopped at a token limit. The output limit is this service's
+  // setting, so the incomplete run is reported as this end's.
   truncated: 500,
+  refused: 422,
 };
 
 function parseBody(request: FastifyRequest): z.infer<typeof ChatBodySchema> {
@@ -75,11 +77,17 @@ function parseBody(request: FastifyRequest): z.infer<typeof ChatBodySchema> {
  * normally, which aborts every run over real HTTP while passing under
  * inject-based tests.)
  */
-function requestSignal(reply: FastifyReply, timeoutMs: number): AbortSignal {
+function requestSignal(request: FastifyRequest, reply: FastifyReply, timeoutMs: number): AbortSignal {
   const clientAbort = new AbortController();
-  reply.raw.on('close', () => {
+  // The socket is watched too: a response queued behind another on the same
+  // connection emits no `close` of its own when the client leaves.
+  const { socket } = request.raw;
+  const leave = (): void => {
     if (!reply.raw.writableFinished) clientAbort.abort();
-  });
+    socket.off('close', leave);
+  };
+  reply.raw.on('close', leave);
+  socket.on('close', leave);
   return AbortSignal.any([clientAbort.signal, AbortSignal.timeout(timeoutMs)]);
 }
 
@@ -111,8 +119,28 @@ async function collectRun(events: AsyncGenerator<AgentEvent>): Promise<Completed
   throw new AppError('incomplete_run', 'Agent stream ended without a terminal event', 502);
 }
 
-function sseWrite(reply: FastifyReply, event: AgentEvent): void {
-  reply.raw.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+/** How long a client has to take the last frames of a run that was cut short. */
+const LAST_FRAMES_MS = 5000;
+
+/** Write one frame. False means the client is reading slower than the run writes. */
+function sseWrite(reply: FastifyReply, event: AgentEvent): boolean {
+  return reply.raw.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+}
+
+/** Wait until the socket takes more, the client leaves, or the run is canceled. */
+async function drained(reply: FastifyReply, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || reply.raw.destroyed) return;
+  await new Promise<void>((resolve) => {
+    const finish = (): void => {
+      reply.raw.off('drain', finish);
+      reply.raw.off('close', finish);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    reply.raw.on('drain', finish);
+    reply.raw.on('close', finish);
+    signal.addEventListener('abort', finish);
+  });
 }
 
 export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
@@ -120,8 +148,8 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
 
   const startRun = (request: FastifyRequest, reply: FastifyReply) => {
     const body = parseBody(request);
-    const signal = requestSignal(reply, config.REQUEST_TIMEOUT_MS);
-    return runAgent({
+    const signal = requestSignal(request, reply, config.REQUEST_TIMEOUT_MS);
+    const events = runAgent({
       provider,
       registry,
       system: body.system ?? DEFAULT_SYSTEM,
@@ -131,11 +159,12 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
       signal,
       log: request.log,
     });
+    return { events, signal };
   };
 
   // Buffered JSON: the whole run in one response body.
   app.post('/v1/chat', async (request, reply) => {
-    const run = await collectRun(startRun(request, reply));
+    const run = await collectRun(startRun(request, reply).events);
     return {
       provider: provider.name,
       answer: run.answer,
@@ -148,16 +177,17 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
   // the stream starts the HTTP status is already sent, so failures arrive as
   // an `error` event frame rather than a problem+json response.
   app.post('/v1/chat/stream', async (request, reply) => {
-    const events = startRun(request, reply); // validation errors still become 400s
+    const { events, signal } = startRun(request, reply); // validation errors still become 400s
     reply.raw.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
-      connection: 'keep-alive',
       'x-accel-buffering': 'no',
+      // An error frame carries no request id, so the stream's headers do.
+      'x-request-id': request.id,
     });
     try {
       for await (const event of events) {
-        sseWrite(reply, event);
+        if (!sseWrite(reply, event)) await drained(reply, signal);
       }
     } catch (err) {
       // The cause goes to the log under this request's id; the frame carries
@@ -166,6 +196,12 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatDeps): void {
       sseWrite(reply, { type: 'error', code: 'stream_failed', message: 'The stream failed' });
     } finally {
       reply.raw.end();
+      // A client that has stopped reading never takes the last frames. Once
+      // its run was canceled, it gets a few seconds and loses the socket.
+      if (signal.aborted && !reply.raw.writableFinished) {
+        const timer = setTimeout(() => reply.raw.destroy(), LAST_FRAMES_MS);
+        reply.raw.on('close', () => clearTimeout(timer));
+      }
     }
   });
 }

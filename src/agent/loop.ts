@@ -1,4 +1,4 @@
-import type { ChatMessage, ContentBlock, Provider } from '../providers/types.js';
+import type { ChatMessage, ContentBlock, Provider, StopReason } from '../providers/types.js';
 import type { ToolRegistry } from '../tools/registry.js';
 
 /**
@@ -64,7 +64,8 @@ export async function* runAgent(opts: AgentLoopOptions): AsyncGenerator<AgentEve
 
     const assistantBlocks: ContentBlock[] = [];
     const pendingTools: Array<{ id: string; name: string; input: unknown }> = [];
-    let stopReason: 'end_turn' | 'tool_use' | 'max_tokens' = 'end_turn';
+    let stopReason: StopReason | undefined;
+    let newPassage = true;
 
     try {
       const stream = opts.provider.stream(
@@ -78,9 +79,19 @@ export async function* runAgent(opts: AgentLoopOptions): AsyncGenerator<AgentEve
       );
       for await (const event of stream) {
         if (event.type === 'text') {
-          answer += event.text;
-          assistantBlocks.push({ kind: 'text', text: event.text });
-          yield { type: 'token', text: event.text };
+          // What the model says before and after a tool call are separate
+          // passages, and nothing in its text marks the break.
+          const runsOn = newPassage && /\S$/.test(answer) && /^\S/.test(event.text);
+          const text = runsOn ? `\n\n${event.text}` : event.text;
+          if (event.text) newPassage = false;
+          answer += text;
+          const last = assistantBlocks.at(-1);
+          if (last?.kind === 'text') last.text += event.text;
+          else assistantBlocks.push({ kind: 'text', text: event.text });
+          yield { type: 'token', text };
+        } else if (event.type === 'reasoning') {
+          newPassage = true;
+          assistantBlocks.push({ kind: 'reasoning', block: event.block });
         } else if (event.type === 'tool_use') {
           pendingTools.push(event);
           assistantBlocks.push({ kind: 'tool_use', id: event.id, name: event.name, input: event.input });
@@ -88,6 +99,9 @@ export async function* runAgent(opts: AgentLoopOptions): AsyncGenerator<AgentEve
           stopReason = event.reason;
         }
       }
+      // A provider can return quietly when it is canceled or cut off. Only a
+      // stop event makes the turn complete.
+      if (stopReason === undefined) throw new Error('The provider stream ended without a stop event');
     } catch (err) {
       // A provider that throws after the signal fired is reporting the
       // cancellation, not a failure of its own.
@@ -102,14 +116,23 @@ export async function* runAgent(opts: AgentLoopOptions): AsyncGenerator<AgentEve
       return;
     }
 
-    // A turn cut off at the output limit is incomplete: its text stops
+    // A turn cut off at a token limit is incomplete: its text stops
     // mid-answer and any tool call in it may be partial. Reporting it as done
     // would return the fragment as the answer.
     if (stopReason === 'max_tokens') {
       yield {
         type: 'error',
         code: 'truncated',
-        message: 'The model reached its output token limit before finishing',
+        message: 'The model reached a token limit before finishing',
+      };
+      return;
+    }
+
+    if (stopReason === 'refused') {
+      yield {
+        type: 'error',
+        code: 'refused',
+        message: 'The model declined to answer, or a content filter stopped it',
       };
       return;
     }
@@ -120,7 +143,12 @@ export async function* runAgent(opts: AgentLoopOptions): AsyncGenerator<AgentEve
     }
 
     // Execute the requested tools and feed the results back.
-    messages.push({ role: 'assistant', blocks: assistantBlocks });
+    // Blank text is left out: a model API can refuse a text block that holds
+    // only whitespace.
+    messages.push({
+      role: 'assistant',
+      blocks: assistantBlocks.filter((b) => b.kind !== 'text' || b.text.trim().length > 0),
+    });
     const resultBlocks: ContentBlock[] = [];
     for (const call of pendingTools) {
       toolCalls++;

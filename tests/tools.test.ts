@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { evaluate } from '../src/tools/calculator.js';
+import { ToolRegistry, defineTool } from '../src/tools/registry.js';
 import { convert } from '../src/tools/units.js';
 import { buildRegistry } from '../src/server.js';
 
@@ -27,6 +29,14 @@ describe('calculator parser', () => {
     expect(() => evaluate('(2 + 3')).toThrow(/parenthesis/);
     expect(() => evaluate('2; process.exit()')).toThrow();
     expect(() => evaluate('1 / 0')).toThrow(/zero/i);
+  });
+
+  it('refuses code with its own message and runs none of it', () => {
+    const probe = globalThis as { calculatorProbe?: number };
+    for (const code of ['2; globalThis.calculatorProbe = 1', '(globalThis.calculatorProbe = 1)', 'globalThis.calculatorProbe = 1']) {
+      expect(() => evaluate(code)).toThrow(/^(Unexpected character|Expected a number)/);
+      expect(probe.calculatorProbe).toBeUndefined();
+    }
   });
 });
 
@@ -67,6 +77,51 @@ describe('tool registry (Zod boundary)', () => {
       expect(run.errorCode).toBe('invalid_input');
       expect(run.error).toMatch(/expression/);
     }
+  });
+
+  it('never calls the executor with input the schema refuses, an unknown key included', async () => {
+    const seen: unknown[] = [];
+    const strict = new ToolRegistry().register(
+      defineTool({
+        name: 'probe',
+        description: 'records its input',
+        schema: z.strictObject({ n: z.number() }),
+        execute: (input) => {
+          seen.push(input);
+          return 'ran';
+        },
+      }),
+    );
+    for (const input of [{ n: 'x' }, {}, null, '{broken', { n: 1, extra: true }]) {
+      expect(await strict.run('probe', input)).toMatchObject({ ok: false, errorCode: 'invalid_input' });
+    }
+    expect(seen).toEqual([]);
+    expect(await strict.run('probe', { n: 1 })).toEqual({ ok: true, result: 'ran' });
+    expect(seen).toEqual([{ n: 1 }]);
+  });
+
+  it('refuses an unknown key on every built-in tool, as the JSON Schema it sends says', async () => {
+    const inputs = {
+      calculator: { expression: '1+1' },
+      unit_convert: { value: 1, from: 'km', to: 'm' },
+      glossary_lookup: { term: 'guardrail' },
+    };
+    for (const spec of registry.specs()) {
+      const input = inputs[spec.name as keyof typeof inputs];
+      expect(spec.inputSchema).toMatchObject({ additionalProperties: false });
+      expect((await registry.run(spec.name, input)).ok).toBe(true);
+      expect(await registry.run(spec.name, { ...input, extra: 1 })).toMatchObject({ errorCode: 'invalid_input' });
+    }
+  });
+
+  it('reports a small conversion as itself and refuses one that is not finite', async () => {
+    const run = (value: number, from: string, to: string) => registry.run('unit_convert', { value, from, to });
+    expect(await run(0.1, 'mg', 'kg')).toEqual({ ok: true, result: '0.1 mg = 1e-7 kg' });
+    expect(await run(1, 'mm', 'mi')).toEqual({ ok: true, result: '1 mm = 6.213712e-7 mi' });
+    expect(await run(10, 'km', 'mi')).toEqual({ ok: true, result: '10 km = 6.213712 mi' });
+    expect(await run(-459.67, 'f', 'k')).toEqual({ ok: true, result: '-459.67 f = 0 k' });
+    expect(await run(1e303, 'm', 'm')).toEqual({ ok: true, result: '1e+303 m = 1e+303 m' });
+    expect(await run(1e308, 'km', 'mm')).toMatchObject({ ok: false, errorCode: 'execution_failed' });
   });
 
   it('rejects unknown tools', async () => {

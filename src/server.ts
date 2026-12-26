@@ -1,8 +1,9 @@
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { randomUUID } from 'node:crypto';
+import type { ServerResponse } from 'node:http';
 import type { AppConfig } from './config.js';
 import { resolveProviderName } from './config.js';
-import { toProblem } from './errors.js';
+import { AppError, toProblem } from './errors.js';
 import { getProvider } from './providers/index.js';
 import type { Provider } from './providers/types.js';
 import { calculatorTool } from './tools/calculator.js';
@@ -19,6 +20,8 @@ export interface BuildAppOptions {
   config: AppConfig;
   /** Test seam: inject a provider instead of resolving one from config. */
   provider?: Provider;
+  /** Test seam: receive the log lines instead of writing them to stdout. */
+  logStream?: { write(line: string): void };
 }
 
 const REQUEST_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -84,6 +87,13 @@ export function writeClientErrorProblem(
   socket: import('node:net').Socket,
 ): void {
   if (err.code === 'ECONNRESET' || socket.destroyed) return;
+  // Bytes written after a response has started would land inside its body.
+  // `_httpMessage` is the response Node has open on this socket.
+  const open = (socket as { _httpMessage?: { headersSent: boolean } })._httpMessage;
+  if (open?.headersSent) {
+    socket.destroy();
+    return;
+  }
   const [status, title] =
     err.code === 'ERR_HTTP_REQUEST_TIMEOUT' ? [408, 'Request Timeout']
       : err.code === 'HPE_HEADER_OVERFLOW' ? [431, 'Request Header Fields Too Large']
@@ -115,8 +125,10 @@ export function buildApp(opts: BuildAppOptions): FastifyInstance {
   const app = Fastify({
     logger: {
       level: config.LOG_LEVEL,
-      // Secrets never reach the logs, even at trace level.
-      redact: ['req.headers.authorization', 'req.headers["x-api-key"]'],
+      ...(opts.logStream ? { stream: opts.logStream } : {}),
+      // Fastify's own `req` serializer logs no credential header. These cover a
+      // header block logged directly, as `{ headers: request.headers }`.
+      redact: ['headers.authorization', 'headers["x-api-key"]'],
     },
     // A client may supply the correlation id, but only a bounded token is
     // accepted: the id is echoed in every problem body and stamped on every
@@ -136,6 +148,28 @@ export function buildApp(opts: BuildAppOptions): FastifyInstance {
         .send(problem);
     },
     clientErrorHandler: writeClientErrorProblem,
+    // Node and Fastify answer a request with no Host header, and one that
+    // arrives while the server closes, with bodies of their own. The hook
+    // below answers the first; the second is served like any other.
+    http: { requireHostHeader: false },
+    return503OnClosing: false,
+  });
+
+  app.addHook('onRequest', async (request) => {
+    if (request.raw.httpVersion === '1.1' && request.headers.host === undefined) {
+      throw new AppError('missing_host', 'An HTTP/1.1 request needs a Host header', 400);
+    }
+  });
+
+  // An Expect header Node cannot meet never becomes a request.
+  app.server.on('checkExpectation', (_request, response: ServerResponse) => {
+    const requestId = randomUUID();
+    app.log.info({ requestId, code: 'expectation_failed' }, 'client error');
+    const detail = 'The Expect header asks for something this service does not do';
+    response.writeHead(417, { 'content-type': 'application/problem+json; charset=utf-8' });
+    response.end(JSON.stringify(
+      { type: 'about:blank', title: 'Expectation Failed', status: 417, detail, code: 'expectation_failed', requestId },
+    ));
   });
 
   // Typed error boundary: every thrown error becomes problem+json exactly once.

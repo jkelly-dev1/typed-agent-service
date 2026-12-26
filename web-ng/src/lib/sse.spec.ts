@@ -41,6 +41,20 @@ describe('SSE framing', () => {
     expect(push('event: token\ndata: {not json\n\n')).toEqual([]);
   });
 
+  it('reads CRLF line endings, wherever a chunk is cut', () => {
+    const wire = (frame({ type: 'token', text: 'a' }) + frame({ type: 'token', text: 'b' })).replace(/\n/g, '\r\n');
+    for (let cut = 0; cut <= wire.length; cut++) {
+      const push = createSseParser();
+      const events = [...push(wire.slice(0, cut)), ...push(wire.slice(cut))];
+      expect(events).toEqual([{ type: 'token', text: 'a' }, { type: 'token', text: 'b' }]);
+    }
+  });
+
+  it('joins the data lines of one frame', () => {
+    const push = createSseParser();
+    expect(push('data: {"type":"token",\ndata: "text":"x"}\n\n')).toEqual([{ type: 'token', text: 'x' }]);
+  });
+
   it('does not emit a frame that has arrived without its terminator', () => {
     const push = createSseParser();
     expect(push('event: token\ndata: {"type":"token","text":"x"}')).toEqual([]);

@@ -1,7 +1,13 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { runChat } from './lib/chat';
-import { isTerminal, type AgentEvent } from './lib/sse';
+import type { AgentEvent } from './lib/sse';
 import { EventStream } from './components/EventStream';
+
+/** True when focus is on `button` or on nothing, and the reader has no text selected. */
+function focusIsLoose(button: HTMLElement | null): boolean {
+  const at = document.activeElement;
+  return at === button || (at === document.body && document.getSelection()?.isCollapsed !== false);
+}
 
 /**
  * One page: ask, watch the run, stop it. No router, no state library, no
@@ -13,13 +19,31 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch } = {}) {
   const [events, setEvents] = useState<AgentEvent[]>([]);
   const [answer, setAnswer] = useState('');
   const [running, setRunning] = useState(false);
+  const [stopped, setStopped] = useState(false);
   const abort = useRef<AbortController | null>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const stop = useRef<HTMLButtonElement>(null);
+  const ran = useRef(false);
+
+  // The control that had focus is disabled when a run starts and again when
+  // it ends. Focus moves to the one that is usable, unless it is elsewhere.
+  useEffect(() => {
+    if (running) {
+      ran.current = true;
+      stop.current?.focus();
+    } else if (ran.current && focusIsLoose(stop.current)) {
+      input.current?.focus();
+    }
+  }, [running]);
+
+  useEffect(() => () => abort.current?.abort(), []); // a page that is gone wants no run
 
   async function send(e: React.FormEvent) {
     e.preventDefault();
     if (running || !message.trim()) return;
     setEvents([]);
     setAnswer('');
+    setStopped(false);
     setRunning(true);
     const controller = new AbortController();
     abort.current = controller;
@@ -41,12 +65,15 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch } = {}) {
         setEvents((list) => [...list, { type: 'error', code: 'network', message: detail }]);
       }
     } finally {
+      setStopped(controller.signal.aborted);
       setRunning(false);
       abort.current = null;
     }
   }
 
-  const finished = events.some(isTerminal);
+  // A failed run says so in the alert, so it has no status of its own.
+  const completed = events.some((e) => e.type === 'done');
+  const status = running ? '' : completed ? 'run complete' : stopped ? 'run stopped' : '';
 
   return (
     <main>
@@ -60,6 +87,7 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch } = {}) {
         <label htmlFor="message">Message</label>
         <textarea
           id="message"
+          ref={input}
           value={message}
           rows={3}
           onChange={(e) => setMessage(e.target.value)}
@@ -71,12 +99,13 @@ export function App({ fetchImpl }: { fetchImpl?: typeof fetch } = {}) {
           </button>
           <button
             type="button"
+            ref={stop}
             onClick={() => abort.current?.abort()}
             disabled={!running}
           >
             Stop
           </button>
-          {finished && !running && <span className="hint">run complete</span>}
+          <span className="hint" role="status">{status}</span>
         </div>
       </form>
 

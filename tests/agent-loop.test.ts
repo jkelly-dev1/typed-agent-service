@@ -64,6 +64,70 @@ describe('agent loop', () => {
     expect(done.answer).toMatch(/could not complete/i);
   });
 
+  it('separates what the model says before a tool call from what it says after', async () => {
+    const provider: Provider = {
+      name: 'scripted',
+      async *stream({ messages }) {
+        if (messages.length === 1) {
+          yield { type: 'text', text: 'Let me ' };
+          yield { type: 'text', text: 'add.' };
+          yield { type: 'tool_use', id: 't1', name: 'calculator', input: { expression: '1+1' } };
+          yield { type: 'stop', reason: 'tool_use' };
+          return;
+        }
+        yield { type: 'text', text: 'It i' };
+        yield { type: 'text', text: 's' };
+        yield { type: 'text', text: ' 2.' };
+        yield { type: 'stop', reason: 'end_turn' };
+      },
+    };
+    const events: AgentEvent[] = [];
+    for await (const event of runAgent({
+      provider,
+      registry: buildRegistry(),
+      system: 'test',
+      userMessage: 'add',
+      maxIterations: 3,
+      maxTokens: 256,
+      signal: new AbortController().signal,
+    })) events.push(event);
+    const answer = 'Let me add.\n\nIt is 2.';
+    expect(events.at(-1)).toMatchObject({ type: 'done', answer });
+    expect(events.map((e) => (e.type === 'token' ? e.text : '')).join('')).toBe(answer);
+  });
+
+  it('survives a tool that fails and finishes the run', async () => {
+    const events = await collect('calc: 1 / 0');
+    expect(events[1]).toMatchObject({ type: 'tool_result', ok: false, content: expect.stringMatching(/zero/i) });
+    expect(events.at(-1)).toMatchObject({ type: 'done', toolCalls: 1 });
+  });
+
+  it('treats a provider that returns without a stop event as cancelled or failed, never done', async () => {
+    for (const [abort, code] of [[true, 'aborted'], [false, 'provider_error']] as const) {
+      const controller = new AbortController();
+      const quiet: Provider = {
+        name: 'quiet',
+        async *stream() {
+          yield { type: 'text', text: 'The answer is' };
+          if (abort) controller.abort();
+        },
+      };
+      const events: AgentEvent[] = [];
+      const run = runAgent({
+        provider: quiet,
+        registry: buildRegistry(),
+        system: 'test',
+        userMessage: 'hi',
+        maxIterations: 5,
+        maxTokens: 256,
+        signal: controller.signal,
+      });
+      for await (const event of run) events.push(event);
+      expect(events.map((e) => e.type)).toEqual(['token', 'error']);
+      expect(events.at(-1)).toMatchObject({ code });
+    }
+  });
+
   it('aborts cleanly when the signal fires', async () => {
     // The loop's own check, not the provider's: an already-aborted signal
     // ends the run before the provider is called at all, with the abort code.

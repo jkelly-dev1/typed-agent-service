@@ -25,6 +25,8 @@ export type AgentEvent =
   | { type: 'done'; answer: string; iterations: number; toolCalls: number }
   | { type: 'error'; code: string; message: string };
 
+const BLANK_LINE = /\r?\n\r?\n/g;
+
 const KNOWN = new Set(['token', 'tool_call', 'tool_result', 'done', 'error']);
 
 /** True for the two frames that end a run. Nothing follows either one. */
@@ -36,11 +38,11 @@ function parseFrame(raw: string): AgentEvent | null {
   // The `event:` line is redundant with data.type and is not trusted: if the
   // two ever disagree, the payload is the one carrying the fields the UI
   // reads.
-  const dataLine = raw.split('\n').find((l) => l.startsWith('data:'));
-  if (!dataLine) return null;
+  const data = raw.split(/\r?\n/).filter((l) => l.startsWith('data:'));
+  if (data.length === 0) return null;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(dataLine.slice(5).trim());
+    parsed = JSON.parse(data.map((l) => l.slice(5)).join('\n'));
   } catch {
     return null; // A frame we cannot read is dropped, not thrown.
   }
@@ -54,21 +56,27 @@ function parseFrame(raw: string): AgentEvent | null {
 
 /**
  * A stateful parser. Feed it chunks in order; it returns whole events only,
- * and holds any partial frame until the rest of it arrives.
+ * and holds any partial frame until the rest of it arrives. A blank line ends a
+ * frame, with either line ending: an intermediary may rewrite LF as CRLF.
  */
 export function createSseParser(): (chunk: string) => AgentEvent[] {
   let buffer = '';
+  let searched = 0;
   return function push(chunk: string): AgentEvent[] {
     buffer += chunk;
     const events: AgentEvent[] = [];
-    let sep = buffer.indexOf('\n\n');
-    while (sep !== -1) {
-      const frame = buffer.slice(0, sep);
-      buffer = buffer.slice(sep + 2);
-      const event = parseFrame(frame);
+    // Only the new text is searched, and the three characters before it: a
+    // blank line can begin there.
+    BLANK_LINE.lastIndex = Math.max(0, searched - 3);
+    let blank = BLANK_LINE.exec(buffer);
+    while (blank) {
+      const event = parseFrame(buffer.slice(0, blank.index));
+      buffer = buffer.slice(blank.index + blank[0].length);
       if (event) events.push(event);
-      sep = buffer.indexOf('\n\n');
+      BLANK_LINE.lastIndex = 0;
+      blank = BLANK_LINE.exec(buffer);
     }
+    searched = buffer.length;
     return events;
   };
 }
